@@ -6,7 +6,6 @@ services:
     command:
       - redpanda
       - start
-      - --one-node-log-mode
       - --overprovisioned
       - --kafka-addr
       - internal://0.0.0.0:29092,external://0.0.0.0:9092
