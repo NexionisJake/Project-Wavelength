@@ -22,7 +22,8 @@ class LLMEndpoint(str, Enum):
     ANTHROPIC = "anthropic"
     COHERE = "cohere"
     AZURE_OPENAI = "azure_openai"
-    BEDROCK = "bedrock"
+    BEDROCK = "bedrock" 
+    GROK = "grok"
 
 class RequestType(str, Enum):
     """Types of LLM requests."""
