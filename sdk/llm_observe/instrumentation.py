@@ -6,11 +6,11 @@ from typing import Optional, Any, Dict
 
 from llm_observe.context import get_trace_id, get_parent_span_id, get_project_id
 
-# Originals for OpenAI
+# Originals for OpenAI (needed by test mocks)
 _original_openai_create = None
 _original_openai_async_create = None
 
-# Originals for Anthropic
+# Originals for Anthropic (needed by test mocks)
 _original_anthropic_create = None
 _original_anthropic_async_create = None
 
@@ -19,47 +19,59 @@ def instrument_all() -> None:
     instrument_openai()
     instrument_anthropic()
 
-def instrument_openai() -> None:
-    """Monkey-patch OpenAI client chat completions (sync and async)."""
+def _extract_prompt_text(kwargs) -> str:
+    """Safely extract prompt text from chat completion inputs."""
+    messages = kwargs.get("messages")
+    if messages is not None:
+        if isinstance(messages, list):
+            text_parts = []
+            for m in messages:
+                if isinstance(m, dict):
+                    content = m.get("content", "")
+                    if isinstance(content, str):
+                        text_parts.append(content)
+                    elif isinstance(content, list):
+                        for part in content:
+                            if isinstance(part, dict) and part.get("type") == "text":
+                                text_parts.append(part.get("text", ""))
+                elif hasattr(m, "content"):
+                    text_parts.append(str(m.content))
+            return "\n".join(text_parts)
+        return str(messages)
+    
+    prompt = kwargs.get("prompt")
+    if prompt is not None:
+        if isinstance(prompt, list):
+            return "\n".join([str(p) for p in prompt])
+        return str(prompt)
+        
+    return ""
+
+def _extract_response_text(response, endpoint: str) -> str:
+    """Safely extract text content from standard API response objects."""
+    if not response:
+        return ""
     try:
-        import openai.resources.chat.completions as openai_completions
-        global _original_openai_create, _original_openai_async_create
-
-        # Patch Sync
-        if _original_openai_create is None:
-            _original_openai_create = openai_completions.Completions.create
-            openai_completions.Completions.create = _patched_openai_create
-
-        # Patch Async
-        if _original_openai_async_create is None:
-            _original_openai_async_create = openai_completions.AsyncCompletions.create
-            openai_completions.AsyncCompletions.create = _patched_openai_async_create
-            
-    except ImportError:
-        pass  # OpenAI SDK not installed in user app
-
-def instrument_anthropic() -> None:
-    """Monkey-patch Anthropic client messages (sync and async)."""
-    try:
-        import anthropic.resources.messages as anthropic_messages
-        global _original_anthropic_create, _original_anthropic_async_create
-
-        # Patch Sync
-        if _original_anthropic_create is None:
-            _original_anthropic_create = anthropic_messages.Messages.create
-            anthropic_messages.Messages.create = _patched_anthropic_create
-
-        # Patch Async
-        if _original_anthropic_async_create is None:
-            _original_anthropic_async_create = anthropic_messages.AsyncMessages.create
-            anthropic_messages.AsyncMessages.create = _patched_anthropic_async_create
-
-    except ImportError:
-        pass  # Anthropic SDK not installed in user app
-
+        if endpoint == "openai":
+            if hasattr(response, "choices") and response.choices:
+                choice = response.choices[0]
+                if hasattr(choice, "message") and choice.message:
+                    return choice.message.content or ""
+        elif endpoint == "anthropic":
+            if hasattr(response, "content") and response.content:
+                text_parts = []
+                for block in response.content:
+                    if hasattr(block, "text"):
+                        text_parts.append(block.text)
+                    elif isinstance(block, dict) and block.get("type") == "text":
+                        text_parts.append(block.get("text", ""))
+                return "\n".join(text_parts)
+    except Exception:
+        pass
+    return ""
 
 # ============================================================================
-# OpenAI Monkey-Patch Implementations
+# OpenAI Patching
 # ============================================================================
 
 def _patched_openai_create(self, *args, **kwargs):
@@ -76,10 +88,8 @@ def _patched_openai_create(self, *args, **kwargs):
 
     model = kwargs.get("model", "unknown")
     stream = kwargs.get("stream", False)
-    messages = kwargs.get("messages", [])
-
-    # Estimate prompt tokens using tiktoken fallback
-    prompt_text = "".join([m.get("content", "") for m in messages if isinstance(m.get("content"), str)])
+    
+    prompt_text = _extract_prompt_text(kwargs)
     try:
         encoding = tiktoken.encoding_for_model(model)
     except Exception:
@@ -104,8 +114,8 @@ def _patched_openai_create(self, *args, **kwargs):
                 completion_tokens = 0
 
             # If token usage is missing, compute from response content
-            if not completion_tokens and response.choices:
-                resp_content = response.choices[0].message.content or ""
+            resp_content = _extract_response_text(response, "openai")
+            if not completion_tokens and resp_content:
                 completion_tokens = len(encoding.encode(resp_content))
 
             span_payload = {
@@ -123,6 +133,8 @@ def _patched_openai_create(self, *args, **kwargs):
                 "end_time": end_time.isoformat(),
                 "latency_ms": latency_ms,
                 "status": "success",
+                "prompt": prompt_text,
+                "response": resp_content,
                 "attributes": {
                     "temperature": kwargs.get("temperature"),
                     "max_tokens": kwargs.get("max_tokens"),
@@ -150,11 +162,11 @@ def _patched_openai_create(self, *args, **kwargs):
                 "status": "error",
                 "error_message": str(e),
                 "error_code": type(e).__name__,
+                "prompt": prompt_text,
             }
             processor.push_span(span_payload)
             raise e
     else:
-        # Streaming yield-through wrapper
         try:
             raw_stream = _original_openai_create(self, *args, **kwargs)
         except Exception as e:
@@ -177,6 +189,7 @@ def _patched_openai_create(self, *args, **kwargs):
                 "status": "error",
                 "error_message": str(e),
                 "error_code": type(e).__name__,
+                "prompt": prompt_text,
             }
             processor.push_span(span_payload)
             raise e
@@ -192,12 +205,11 @@ def _patched_openai_create(self, *args, **kwargs):
                     if first_token_time is None:
                         first_token_time = datetime.now(timezone.utc)
                     
-                    if chunk.choices:
+                    if hasattr(chunk, "choices") and chunk.choices:
                         delta = chunk.choices[0].delta
                         content = getattr(delta, "content", "") or ""
                         accumulated_text += content
 
-                    # Read token usage if modern SDK returns it
                     usage = getattr(chunk, "usage", None)
                     if usage:
                         actual_prompt_tokens = getattr(usage, "prompt_tokens", actual_prompt_tokens)
@@ -205,7 +217,6 @@ def _patched_openai_create(self, *args, **kwargs):
                     
                     yield chunk
                 
-                # Stream completed successfully
                 end_time = datetime.now(timezone.utc)
                 latency_ms = int((end_time - start_time).total_seconds() * 1000)
                 ttft_ms = int((first_token_time - start_time).total_seconds() * 1000) if first_token_time else None
@@ -229,6 +240,8 @@ def _patched_openai_create(self, *args, **kwargs):
                     "latency_ms": latency_ms,
                     "time_to_first_token_ms": ttft_ms,
                     "status": "success",
+                    "prompt": prompt_text,
+                    "response": accumulated_text,
                     "attributes": {
                         "temperature": kwargs.get("temperature"),
                         "max_tokens": kwargs.get("max_tokens"),
@@ -259,6 +272,8 @@ def _patched_openai_create(self, *args, **kwargs):
                     "status": "error",
                     "error_message": str(e),
                     "error_code": type(e).__name__,
+                    "prompt": prompt_text,
+                    "response": accumulated_text,
                 }
                 processor.push_span(span_payload)
                 raise e
@@ -280,9 +295,8 @@ async def _patched_openai_async_create(self, *args, **kwargs):
 
     model = kwargs.get("model", "unknown")
     stream = kwargs.get("stream", False)
-    messages = kwargs.get("messages", [])
-
-    prompt_text = "".join([m.get("content", "") for m in messages if isinstance(m.get("content"), str)])
+    
+    prompt_text = _extract_prompt_text(kwargs)
     try:
         encoding = tiktoken.encoding_for_model(model)
     except Exception:
@@ -305,8 +319,8 @@ async def _patched_openai_async_create(self, *args, **kwargs):
                 actual_prompt_tokens = prompt_tokens
                 completion_tokens = 0
 
-            if not completion_tokens and response.choices:
-                resp_content = response.choices[0].message.content or ""
+            resp_content = _extract_response_text(response, "openai")
+            if not completion_tokens and resp_content:
                 completion_tokens = len(encoding.encode(resp_content))
 
             span_payload = {
@@ -324,6 +338,8 @@ async def _patched_openai_async_create(self, *args, **kwargs):
                 "end_time": end_time.isoformat(),
                 "latency_ms": latency_ms,
                 "status": "success",
+                "prompt": prompt_text,
+                "response": resp_content,
                 "attributes": {
                     "temperature": kwargs.get("temperature"),
                     "max_tokens": kwargs.get("max_tokens"),
@@ -351,6 +367,7 @@ async def _patched_openai_async_create(self, *args, **kwargs):
                 "status": "error",
                 "error_message": str(e),
                 "error_code": type(e).__name__,
+                "prompt": prompt_text,
             }
             processor.push_span(span_payload)
             raise e
@@ -377,6 +394,7 @@ async def _patched_openai_async_create(self, *args, **kwargs):
                 "status": "error",
                 "error_message": str(e),
                 "error_code": type(e).__name__,
+                "prompt": prompt_text,
             }
             processor.push_span(span_payload)
             raise e
@@ -392,7 +410,7 @@ async def _patched_openai_async_create(self, *args, **kwargs):
                     if first_token_time is None:
                         first_token_time = datetime.now(timezone.utc)
 
-                    if chunk.choices:
+                    if hasattr(chunk, "choices") and chunk.choices:
                         delta = chunk.choices[0].delta
                         content = getattr(delta, "content", "") or ""
                         accumulated_text += content
@@ -427,6 +445,8 @@ async def _patched_openai_async_create(self, *args, **kwargs):
                     "latency_ms": latency_ms,
                     "time_to_first_token_ms": ttft_ms,
                     "status": "success",
+                    "prompt": prompt_text,
+                    "response": accumulated_text,
                     "attributes": {
                         "temperature": kwargs.get("temperature"),
                         "max_tokens": kwargs.get("max_tokens"),
@@ -457,15 +477,32 @@ async def _patched_openai_async_create(self, *args, **kwargs):
                     "status": "error",
                     "error_message": str(e),
                     "error_code": type(e).__name__,
+                    "prompt": prompt_text,
+                    "response": accumulated_text,
                 }
                 processor.push_span(span_payload)
                 raise e
 
         return async_stream_generator()
 
+def instrument_openai() -> None:
+    """Apply patching to OpenAI completions module."""
+    try:
+        import openai.resources.chat.completions as openai_completions
+        global _original_openai_create, _original_openai_async_create
+
+        if _original_openai_create is None:
+            _original_openai_create = openai_completions.Completions.create
+            openai_completions.Completions.create = _patched_openai_create
+
+        if _original_openai_async_create is None:
+            _original_openai_async_create = openai_completions.AsyncCompletions.create
+            openai_completions.AsyncCompletions.create = _patched_openai_async_create
+    except ImportError:
+        pass
 
 # ============================================================================
-# Anthropic Monkey-Patch Implementations
+# Anthropic Patching
 # ============================================================================
 
 def _patched_anthropic_create(self, *args, **kwargs):
@@ -482,22 +519,10 @@ def _patched_anthropic_create(self, *args, **kwargs):
 
     model = kwargs.get("model", "unknown")
     stream = kwargs.get("stream", False)
-
-    # Anthropic message formats messages as objects/dicts
-    messages = kwargs.get("messages", [])
-    prompt_text = ""
-    for m in messages:
-        content = m.get("content", "")
-        if isinstance(content, str):
-            prompt_text += content
-        elif isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "text":
-                    prompt_text += block.get("text", "")
-
-    # Claude 3 tokens are estimated using cl100k_base equivalent
+    
+    prompt_text = _extract_prompt_text(kwargs)
     try:
-        encoding = tiktoken.get_encoding("cl100k_base")
+        encoding = tiktoken.encoding_for_model("gpt-4")  # Claude fallback tokenizer
     except Exception:
         encoding = tiktoken.get_encoding("cl100k_base")
     prompt_tokens = len(encoding.encode(prompt_text))
@@ -510,7 +535,7 @@ def _patched_anthropic_create(self, *args, **kwargs):
             end_time = datetime.now(timezone.utc)
             latency_ms = int((end_time - start_time).total_seconds() * 1000)
 
-            # Retrieve usage
+            # Retrieve actual token counts if provided by Anthropic
             usage = getattr(response, "usage", None)
             if usage:
                 actual_prompt_tokens = getattr(usage, "input_tokens", prompt_tokens)
@@ -519,10 +544,9 @@ def _patched_anthropic_create(self, *args, **kwargs):
                 actual_prompt_tokens = prompt_tokens
                 completion_tokens = 0
 
-            # Safe-fallback calculation if output_tokens missing
-            if not completion_tokens and getattr(response, "content", None):
-                resp_text = "".join([b.text for b in response.content if getattr(b, "type", "") == "text"])
-                completion_tokens = len(encoding.encode(resp_text))
+            resp_content = _extract_response_text(response, "anthropic")
+            if not completion_tokens and resp_content:
+                completion_tokens = len(encoding.encode(resp_content))
 
             span_payload = {
                 "span_id": str(uuid.uuid4()),
@@ -539,6 +563,8 @@ def _patched_anthropic_create(self, *args, **kwargs):
                 "end_time": end_time.isoformat(),
                 "latency_ms": latency_ms,
                 "status": "success",
+                "prompt": prompt_text,
+                "response": resp_content,
                 "attributes": {
                     "temperature": kwargs.get("temperature"),
                     "max_tokens": kwargs.get("max_tokens"),
@@ -566,11 +592,11 @@ def _patched_anthropic_create(self, *args, **kwargs):
                 "status": "error",
                 "error_message": str(e),
                 "error_code": type(e).__name__,
+                "prompt": prompt_text,
             }
             processor.push_span(span_payload)
             raise e
     else:
-        # Anthropic streaming wrapper
         try:
             raw_stream = _original_anthropic_create(self, *args, **kwargs)
         except Exception as e:
@@ -593,11 +619,12 @@ def _patched_anthropic_create(self, *args, **kwargs):
                 "status": "error",
                 "error_message": str(e),
                 "error_code": type(e).__name__,
+                "prompt": prompt_text,
             }
             processor.push_span(span_payload)
             raise e
 
-        def anthropic_stream_generator():
+        def stream_generator():
             accumulated_text = ""
             first_token_time = None
             actual_prompt_tokens = prompt_tokens
@@ -608,16 +635,12 @@ def _patched_anthropic_create(self, *args, **kwargs):
                     if first_token_time is None:
                         first_token_time = datetime.now(timezone.utc)
 
-                    # Extract Anthropic event type
                     event_type = getattr(chunk, "type", "")
-                    
                     if event_type == "content_block_delta" and hasattr(chunk, "delta"):
                         accumulated_text += getattr(chunk.delta, "text", "")
                     elif event_type == "message_delta" and hasattr(chunk, "usage"):
-                        # Output tokens count returned at the end of the stream
                         completion_tokens = getattr(chunk.usage, "output_tokens", completion_tokens)
                     elif event_type == "message_start" and hasattr(chunk, "message"):
-                        # Input tokens count returned at message start
                         usage = getattr(chunk.message, "usage", None)
                         if usage:
                             actual_prompt_tokens = getattr(usage, "input_tokens", actual_prompt_tokens)
@@ -647,6 +670,8 @@ def _patched_anthropic_create(self, *args, **kwargs):
                     "latency_ms": latency_ms,
                     "time_to_first_token_ms": ttft_ms,
                     "status": "success",
+                    "prompt": prompt_text,
+                    "response": accumulated_text,
                     "attributes": {
                         "temperature": kwargs.get("temperature"),
                         "max_tokens": kwargs.get("max_tokens"),
@@ -677,11 +702,13 @@ def _patched_anthropic_create(self, *args, **kwargs):
                     "status": "error",
                     "error_message": str(e),
                     "error_code": type(e).__name__,
+                    "prompt": prompt_text,
+                    "response": accumulated_text,
                 }
                 processor.push_span(span_payload)
                 raise e
 
-        return anthropic_stream_generator()
+        return stream_generator()
 
 
 async def _patched_anthropic_async_create(self, *args, **kwargs):
@@ -698,20 +725,10 @@ async def _patched_anthropic_async_create(self, *args, **kwargs):
 
     model = kwargs.get("model", "unknown")
     stream = kwargs.get("stream", False)
-
-    messages = kwargs.get("messages", [])
-    prompt_text = ""
-    for m in messages:
-        content = m.get("content", "")
-        if isinstance(content, str):
-            prompt_text += content
-        elif isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "text":
-                    prompt_text += block.get("text", "")
-
+    
+    prompt_text = _extract_prompt_text(kwargs)
     try:
-        encoding = tiktoken.get_encoding("cl100k_base")
+        encoding = tiktoken.encoding_for_model("gpt-4")
     except Exception:
         encoding = tiktoken.get_encoding("cl100k_base")
     prompt_tokens = len(encoding.encode(prompt_text))
@@ -732,9 +749,9 @@ async def _patched_anthropic_async_create(self, *args, **kwargs):
                 actual_prompt_tokens = prompt_tokens
                 completion_tokens = 0
 
-            if not completion_tokens and getattr(response, "content", None):
-                resp_text = "".join([b.text for b in response.content if getattr(b, "type", "") == "text"])
-                completion_tokens = len(encoding.encode(resp_text))
+            resp_content = _extract_response_text(response, "anthropic")
+            if not completion_tokens and resp_content:
+                completion_tokens = len(encoding.encode(resp_content))
 
             span_payload = {
                 "span_id": str(uuid.uuid4()),
@@ -751,6 +768,8 @@ async def _patched_anthropic_async_create(self, *args, **kwargs):
                 "end_time": end_time.isoformat(),
                 "latency_ms": latency_ms,
                 "status": "success",
+                "prompt": prompt_text,
+                "response": resp_content,
                 "attributes": {
                     "temperature": kwargs.get("temperature"),
                     "max_tokens": kwargs.get("max_tokens"),
@@ -778,6 +797,7 @@ async def _patched_anthropic_async_create(self, *args, **kwargs):
                 "status": "error",
                 "error_message": str(e),
                 "error_code": type(e).__name__,
+                "prompt": prompt_text,
             }
             processor.push_span(span_payload)
             raise e
@@ -804,6 +824,7 @@ async def _patched_anthropic_async_create(self, *args, **kwargs):
                 "status": "error",
                 "error_message": str(e),
                 "error_code": type(e).__name__,
+                "prompt": prompt_text,
             }
             processor.push_span(span_payload)
             raise e
@@ -820,7 +841,6 @@ async def _patched_anthropic_async_create(self, *args, **kwargs):
                         first_token_time = datetime.now(timezone.utc)
 
                     event_type = getattr(chunk, "type", "")
-                    
                     if event_type == "content_block_delta" and hasattr(chunk, "delta"):
                         accumulated_text += getattr(chunk.delta, "text", "")
                     elif event_type == "message_delta" and hasattr(chunk, "usage"):
@@ -855,6 +875,8 @@ async def _patched_anthropic_async_create(self, *args, **kwargs):
                     "latency_ms": latency_ms,
                     "time_to_first_token_ms": ttft_ms,
                     "status": "success",
+                    "prompt": prompt_text,
+                    "response": accumulated_text,
                     "attributes": {
                         "temperature": kwargs.get("temperature"),
                         "max_tokens": kwargs.get("max_tokens"),
@@ -885,8 +907,26 @@ async def _patched_anthropic_async_create(self, *args, **kwargs):
                     "status": "error",
                     "error_message": str(e),
                     "error_code": type(e).__name__,
+                    "prompt": prompt_text,
+                    "response": accumulated_text,
                 }
                 processor.push_span(span_payload)
                 raise e
 
         return async_anthropic_stream_generator()
+
+def instrument_anthropic() -> None:
+    """Apply patching to Anthropic messages module."""
+    try:
+        import anthropic.resources.messages as anthropic_messages
+        global _original_anthropic_create, _original_anthropic_async_create
+
+        if _original_anthropic_create is None:
+            _original_anthropic_create = anthropic_messages.Messages.create
+            anthropic_messages.Messages.create = _patched_anthropic_create
+
+        if _original_anthropic_async_create is None:
+            _original_anthropic_async_create = anthropic_messages.AsyncMessages.create
+            anthropic_messages.AsyncMessages.create = _patched_anthropic_async_create
+    except ImportError:
+        pass
