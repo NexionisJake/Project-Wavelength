@@ -9,13 +9,13 @@ As AI applications scale, developers face blind spots regarding cost, latency, a
 
 ```mermaid
 graph TD
-    A[Client App] -->|LLM SDK wrapper| B(OpenAI / Anthropic)
-    A -->|Async Kafka Producer| C[Kafka / Redpanda Broker]
+    A[Client App] -->|LLM SDK wrapper| B["OpenAI / Anthropic"]
+    A -->|Async Kafka Producer| C["Kafka / Redpanda Broker"]
     
     C -->|Topic: llm.spans.raw| D[FastAPI Enrichment Worker]
     
-    D <-->|Deduplication & EWMA| E[(Redis)]
-    D -->|S3 Upload (Prompts)| F[(MinIO / S3)]
+    D <-->|"Deduplication & EWMA"| E[(Redis)]
+    D -->|"S3 Upload (Prompts)"| F[("MinIO / S3")]
     D -->|Batch Insert| G[(ClickHouse)]
     
     E -->|Pub/Sub Anomalies| H[FastAPI SSE Endpoint]
