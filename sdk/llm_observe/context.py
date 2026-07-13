@@ -34,9 +34,7 @@ def trace(name: str, project_id: Optional[str] = None) -> Generator[None, None, 
 
     # Determine project ID: use parameter if provided, otherwise inherit from context.
     active_project_id = project_id or existing_project_id
-    if not active_project_id:
-        # Fallback if no project ID is provided or inherited.
-        active_project_id = "default_project"
+    active_project_id = project_id or existing_project_id
 
     new_span_id = str(uuid.uuid4())
 

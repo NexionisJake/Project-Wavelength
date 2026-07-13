@@ -10,8 +10,22 @@ from app.schema import Span
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("collector")
 
+from fastapi.middleware.cors import CORSMiddleware
+
 app = FastAPI(title="LLM Observability Collector")
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+from app.api.queries import router as queries_router
+from app.api.alerts import router as alerts_router
+app.include_router(queries_router)
+app.include_router(alerts_router, prefix="/api/v1")
 # Global Kafka Producer instance
 producer = None
 

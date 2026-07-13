@@ -163,10 +163,23 @@ def process_span(span_data: dict) -> None:
     span_data["cost_usd"] = cost
     span_data["total_tokens"] = prompt_tokens + completion_tokens
 
-    # 4. Exponentially Weighted Moving Average (EWMA) Anomaly Detection
+    # 4. Dual-Write Metrics & EWMA Anomaly Detection
     project_id = span_data.get("project_id", "default_project")
     latency_ms = span_data.get("latency_ms", 0)
-    alpha = 0.1
+
+    # Increment real-time rolling counters (5-min TTL)
+    live_spend_key = f"live_spend:{project_id}"
+    live_reqs_key = f"live_requests:{project_id}"
+    
+    redis_client.incrbyfloat(live_spend_key, cost)
+    redis_client.expire(live_spend_key, 300)
+    
+    redis_client.incr(live_reqs_key)
+    redis_client.expire(live_reqs_key, 300)
+
+    # EWMA settings
+    alpha_latency = 0.15
+    alpha_cost = 0.20
 
     # Latency EWMA
     latency_key = f"ewma:latency:{project_id}:{model}"
@@ -176,7 +189,7 @@ def process_span(span_data: dict) -> None:
         old_latency_ewma = float(latency_ms)
     else:
         old_latency_ewma = float(old_latency_ewma_str)
-        new_latency_ewma = (alpha * latency_ms) + ((1.0 - alpha) * old_latency_ewma)
+        new_latency_ewma = (alpha_latency * latency_ms) + ((1.0 - alpha_latency) * old_latency_ewma)
         redis_client.set(latency_key, str(new_latency_ewma))
 
         if old_latency_ewma > 0 and latency_ms > 2.0 * old_latency_ewma:
@@ -199,7 +212,7 @@ def process_span(span_data: dict) -> None:
         old_cost_ewma = cost
     else:
         old_cost_ewma = float(old_cost_ewma_str)
-        new_cost_ewma = (alpha * cost) + ((1.0 - alpha) * old_cost_ewma)
+        new_cost_ewma = (alpha_cost * cost) + ((1.0 - alpha_cost) * old_cost_ewma)
         redis_client.set(cost_key, str(new_cost_ewma))
 
         if old_cost_ewma > 0.000001 and cost > 2.0 * old_cost_ewma:

@@ -25,36 +25,15 @@ def init_db() -> None:
     
     client = get_client()
     
-    create_table_query = """
-    CREATE TABLE IF NOT EXISTS spans (
-        span_id String,
-        trace_id String,
-        parent_span_id Nullable(String),
-        project_id String,
-        model String,
-        endpoint String,
-        request_type String,
-        prompt_text_ref Nullable(String),
-        response_text_ref Nullable(String),
-        system_prompt_ref Nullable(String),
-        prompt_tokens UInt32,
-        completion_tokens UInt32,
-        total_tokens UInt32,
-        start_time DateTime64(6, 'UTC'),
-        end_time DateTime64(6, 'UTC'),
-        latency_ms UInt32,
-        time_to_first_token_ms Nullable(UInt32),
-        cost_usd Float64,
-        status String,
-        error_message Nullable(String),
-        error_code Nullable(String),
-        attributes String,
-        version UInt32
-    ) ENGINE = ReplacingMergeTree(version)
-    PARTITION BY toYYYYMM(start_time)
-    ORDER BY (project_id, start_time, trace_id, span_id)
-    """
-    client.execute(create_table_query)
+    # Read init.sql
+    init_sql_path = os.path.join(os.path.dirname(__file__), "init.sql")
+    with open(init_sql_path, "r") as f:
+        sql = f.read()
+        
+    # Execute statements individually (separated by ';')
+    statements = [stmt.strip() for stmt in sql.split(";") if stmt.strip()]
+    for stmt in statements:
+        client.execute(stmt)
 
 def insert_spans(spans: List[Dict[str, Any]]) -> None:
     """Bulk insert spans into ClickHouse."""
@@ -108,4 +87,8 @@ def insert_spans(spans: List[Dict[str, Any]]) -> None:
         ))
         
     if data:
-        client.execute(query, data)
+        try:
+            client.execute(query, data)
+        except Exception as e:
+            print(f"CLICKHOUSE INSERT ERROR: {e}")
+            raise
